@@ -1,0 +1,8 @@
+{
+  "name": "herdr-hub",
+  "version": "0.1.0",
+  "description": "Herdr-only extensions: deterministic observability hooks, steering policies and multi-agent orchestration (hub CLI). Loaded via CLAUDE_CODE_PLUGIN_DIRS only inside herdr panes.",
+  "author": { "name": "GuillermoSego" },
+  "license": "MIT",
+  "keywords": ["herdr", "orchestration", "observability", "hooks"]
+}

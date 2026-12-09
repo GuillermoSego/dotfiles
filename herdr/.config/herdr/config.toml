@@ -50,6 +50,21 @@ command = "lazygit"
 width   = "90%"
 height  = "90%"
 
+# herdr-hub (hub/README.md): paneles de orquestación alimentados por hooks.
+# prefix o → board (árbol supervisor → workers) en popup; prefix O → feed de
+# actividad en un split. Ambos son panes del plugin herdr-hub (herdr plugin link).
+[[keys.command]]
+key         = "prefix+o"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub open board"
+description = "hub: board"
+
+[[keys.command]]
+key         = "prefix+shift+o"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub open activity"
+description = "hub: activity"
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 🎨  Theme — Cyberdream (misma paleta que tmux/nvim)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -96,6 +111,16 @@ tab_bar_right_separator = " │ "
 # workspace/tab en el título de la pestaña de Terminal.app.
 show_agent_labels_on_pane_borders = true
 window_title = "herdr: {workspace} · {tab}"
+
+# Filas de la sidebar para Claude: la 3ª muestra tokens que reportan los hooks
+# de herdr-hub (pane metadata): rol (supervisor/worker), modelo, contexto y la
+# herramienta en curso. Sin hub los tokens no existen y la fila queda vacía.
+[ui.sidebar.agents.rows_by_agent]
+claude = [
+  ["state_icon", "workspace", "tab"],
+  ["terminal_title_stripped"],
+  [{ token = "$role", fg = "#bd5eff" }, { token = "$model", fg = "#5ea1ff" }, { token = "$ctx", fg = "#5ef1ff" }, { token = "$tool", dim = true }],
+]
 
 # Notificación del sistema cuando un agente en background termina o te necesita
 [ui.toast]

@@ -112,3 +112,11 @@ for _cmd in nvm node npm npx yarn pnpm; do
 done
 unset _cmd
 export PATH="$HOME/.local/bin:$PATH"
+
+# herdr-hub: plugin de Claude Code SOLO dentro de herdr (HERDR_ENV=1 lo pone
+# herdr en cada pane). Fuera de herdr Claude Code queda intacto.
+# Ver herdr/.config/herdr/hub/README.md
+if [[ "${HERDR_ENV:-}" == 1 && -d "$HOME/.config/herdr/hub/claude-plugin" ]]; then
+    export CLAUDE_CODE_PLUGIN_DIRS="$HOME/.config/herdr/hub/claude-plugin"
+    export PATH="$HOME/.config/herdr/hub/bin:$PATH"
+fi

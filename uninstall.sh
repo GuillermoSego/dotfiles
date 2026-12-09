@@ -25,6 +25,12 @@ remove_link "$HOME/.tmux.conf"
 remove_link "$HOME/.config/nvim"
 remove_link "$HOME/.config/herdr/config.toml"
 remove_link "$HOME/.config/herdr/scripts"
+if command -v herdr >/dev/null 2>&1 && herdr plugin list --json 2>/dev/null | grep -q '"plugin_id":"herdr-hub"'; then
+  echo "Unlinking herdr plugin: herdr-hub"
+  herdr plugin unlink herdr-hub >/dev/null || true
+fi
+remove_link "$HOME/.config/herdr/hub"
+# El estado de herdr-hub (~/.local/state/herdr-hub: eventos, resultados) se conserva.
 for skill in "$REPO_DIR"/claude/.claude/skills/*/; do
   remove_link "$HOME/.claude/skills/$(basename "$skill")"
 done

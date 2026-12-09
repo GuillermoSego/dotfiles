@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "_doc": "Default steering rules (versioned). Override or disable in ~/.local/state/herdr-hub/policy.json: {\"disable\": [\"rule-id\"], \"rules\": [...], \"checkpoints\": {...}}. See hub/README.md.",
+  "rules": [
+    {
+      "id": "worker-no-push",
+      "roles": ["worker"],
+      "tools": ["Bash"],
+      "match": "\\bgit\\s+push\\b",
+      "action": "deny",
+      "reason": "herdr-hub policy: workers never push. Commit locally if asked and report back; the supervisor decides what to push."
+    },
+    {
+      "id": "worker-destructive-git",
+      "roles": ["worker"],
+      "tools": ["Bash"],
+      "match": "\\bgit\\s+(reset\\s+--hard|clean\\s+-[a-zA-Z]*f|checkout\\s+--\\s|branch\\s+-D)",
+      "action": "ask",
+      "reason": "herdr-hub policy: destructive git command from a worker needs human approval."
+    },
+    {
+      "id": "worker-stay-in-cwd",
+      "roles": ["worker"],
+      "tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+      "outside_cwd": true,
+      "action": "deny",
+      "reason": "herdr-hub policy: workers only edit files inside their working directory. Report the needed change to the supervisor instead."
+    }
+  ],
+  "checkpoints": {
+    "deliver_inbox_on_stop": true
+  }
+}

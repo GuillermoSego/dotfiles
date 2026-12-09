@@ -1,0 +1,49 @@
+# herdr-hub — herdr side of the hub (panels + agent-panel views).
+# Linked by install.sh:  herdr plugin link ~/.config/herdr/hub
+# Claude Code side lives in claude-plugin/ (loaded via CLAUDE_CODE_PLUGIN_DIRS).
+id = "herdr-hub"
+name = "herdr-hub"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Multi-agent orchestration panels: supervisor/worker board and live activity feed from Claude Code hooks."
+platforms = ["macos", "linux"]
+
+# Orchestration board: tree of supervisors → workers, state, model, tool, ctx, cost.
+[[panes]]
+id = "board"
+title = "hub board"
+placement = "popup"
+width = "90%"
+height = "85%"
+command = ["python3", "lib/board.py"]
+
+# Live feed of tool calls, failures, policy denials, steering, herdr state changes.
+[[panes]]
+id = "activity"
+title = "hub activity"
+placement = "split"
+command = ["python3", "lib/activity.py"]
+
+[[actions]]
+id = "board"
+title = "hub: open board"
+contexts = ["workspace"]
+command = ["python3", "bin/hub", "open", "board"]
+
+[[actions]]
+id = "activity"
+title = "hub: open activity feed"
+contexts = ["workspace"]
+command = ["python3", "bin/hub", "open", "activity"]
+
+[[actions]]
+id = "team-view"
+title = "hub: agent panel shows only supervisors/workers"
+contexts = ["workspace"]
+command = ["python3", "bin/hub", "view", "team"]
+
+[[actions]]
+id = "reset-view"
+title = "hub: restore the default agent panel"
+contexts = ["workspace"]
+command = ["python3", "bin/hub", "view", "reset"]

@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""hub: supervisor/worker orchestration on top of herdr (herdr-hub).
+
+Run `hub help` for the command list. Every command talks to the herdr server
+of the current pane (HERDR_SOCKET_PATH); worker identity and results come from
+the herdr-hub hooks (no screen scraping, no model-generated summaries).
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+HUB_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(HUB_ROOT, "lib"))
+
+import hub_common as hc  # noqa: E402
+import hub_policy as hp  # noqa: E402
+import hub_state as hs  # noqa: E402
+
+PLUGIN_DIR = os.path.join(HUB_ROOT, "claude-plugin")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+SETTLED = ("idle", "done", "blocked")
+
+
+def die(msg, code=1):
+    sys.stderr.write("hub: %s\n" % msg)
+    sys.exit(code)
+
+
+def out(data, as_json=True):
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+    else:
+        print(data)
+
+
+def require_herdr():
+    if os.environ.get("HERDR_ENV") != "1" or not os.environ.get("HERDR_SOCKET_PATH"):
+        die("not running inside a herdr pane (HERDR_ENV != 1)")
+
+
+def call(method, params=None, timeout=10.0):
+    try:
+        return hc.herdr_call(method, params or {}, timeout=timeout)
+    except hc.HerdrError as e:
+        die("herdr %s failed: %s" % (method, e))
+
+
+# ── Registry: <state>/agents/<name>.json, one per hub-spawned agent ──────
+
+def reg_path(name):
+    return hc.path("agents", "%s.json" % name)
+
+
+def reg_get(name):
+    return hc.read_json(reg_path(name))
+
+
+def reg_update(_name, **fields):
+    data = reg_get(_name) or {"name": _name}
+    data.update(fields)
+    hc.write_json(reg_path(_name), data)
+    return data
+
+
+def live_agents():
+    return call("agent.list").get("agents", [])
+
+
+def resolve(target):
+    """Name or pane id -> (live agent dict or None, registry dict or None)."""
+    # Match on the live herdr name (cleared when the agent exits), never on a
+    # registry pane id alone: pane ids are reused after a herdr server restart.
+    reg = reg_get(target) if NAME_RE.match(target) else None
+    for a in live_agents():
+        if a.get("name") == target or (":" in target and a.get("pane_id") == target):
+            return a, reg
+    return None, reg
+
+
+def caller_identity():
+    me = os.environ.get("HUB_AGENT")
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not me:
+        for a in live_agents():
+            if a.get("pane_id") == pane and a.get("name"):
+                me = a["name"]
+    return me or pane, pane
+
+
+# ── spawn ────────────────────────────────────────────────────────────────
+
+def pick_split_target(parent_pane, direction):
+    """First worker splits the supervisor to the right; later ones stack down."""
+    if direction != "auto":
+        return parent_pane, direction
+    live = {a.get("name") for a in live_agents()}
+    workers = []
+    for f in os.listdir(hc.path("agents")):
+        r = hc.read_json(hc.path("agents", f)) or {}
+        if r.get("parent_pane") == parent_pane and r.get("name") in live:
+            workers.append(r)
+    if workers:
+        workers.sort(key=lambda r: r.get("created", 0))
+        return workers[-1]["pane_id"], "down"
+    return parent_pane, "right"
+
+
+def mark_supervisor(pane):
+    roles = hc.path("roles")
+    os.makedirs(roles, mode=0o700, exist_ok=True)
+    with open(os.path.join(roles, hc.pane_key(pane)), "w") as f:
+        f.write("supervisor")
+    try:
+        hc.report_metadata(pane, tokens={"role": "supervisor"})
+    except hc.HerdrError:
+        pass
+
+
+def cmd_spawn(a):
+    require_herdr()
+    hc.ensure_dirs()
+    if not NAME_RE.match(a.name):
+        die("invalid name %r (use [a-z][a-z0-9_-]{0,31})" % a.name)
+    live, _ = resolve(a.name)
+    if live:
+        die("an agent named %r is already live in %s" % (a.name, live["pane_id"]))
+    parent, parent_pane = caller_identity()
+    cwd = os.path.abspath(a.cwd or os.getcwd())
+    prompt = a.prompt
+    if a.prompt_file:
+        with open(a.prompt_file) as f:
+            prompt = f.read()
+    task = a.task or (prompt.strip().splitlines()[0][:120] if prompt else None)
+
+    env = {"HUB_AGENT": a.name, "HUB_ROLE": "worker", "HUB_PARENT": parent or "",
+           "HUB_PARENT_PANE": parent_pane or "", "HUB_TASK": task or "", "HUB_MODEL": a.model or "",
+           "HUB_HARNESS": a.kind}
+    if a.kind == "claude":
+        env["CLAUDE_CODE_PLUGIN_DIRS"] = PLUGIN_DIR
+    if os.environ.get("HUB_STATE_DIR"):  # keep test/alt state dirs isolated
+        env["HUB_STATE_DIR"] = os.environ["HUB_STATE_DIR"]
+
+    if a.tab:
+        res = call("tab.create", {"workspace_id": os.environ.get("HERDR_WORKSPACE_ID"), "cwd": cwd,
+                                  "label": a.name, "env": env, "focus": False})
+        pane_id = res["root_pane"]["pane_id"]
+    else:
+        target, direction = pick_split_target(parent_pane, a.direction)
+        res = call("pane.split", {"target_pane_id": target, "direction": direction, "cwd": cwd,
+                                  "env": env, "focus": False})
+        pane_id = res["pane"]["pane_id"]
+    try:
+        call("pane.rename", {"pane_id": pane_id, "label": a.name}, timeout=3)
+    except SystemExit:
+        pass
+
+    args = []
+    if a.model:
+        args += ["--model", a.model]
+    if a.kind == "claude":
+        args += ["--name", a.name]
+        if a.permission_mode:
+            args += ["--permission-mode", a.permission_mode]
+    args += a.agent_args or []
+
+    reg = reg_update(a.name, name=a.name, kind=a.kind, model=a.model, task=task, cwd=cwd,
+                     pane_id=pane_id, parent=parent, parent_pane=parent_pane, created=time.time(),
+                     spawned_by_hub=True, last_prompt_ts=None, finished=None)
+    if parent_pane:
+        mark_supervisor(parent_pane)
+
+    # The new shell needs a moment to reach its prompt; agent.start refuses until then.
+    deadline = time.time() + 20
+    while True:
+        try:
+            hc.herdr_call("agent.start", {"name": a.name, "kind": a.kind, "pane_id": pane_id,
+                                          "args": args, "timeout_ms": 60000}, timeout=70)
+            break
+        except hc.HerdrError as e:
+            if time.time() > deadline or not re.search(r"not_available|shell|prompt|busy", str(e)):
+                die("agent start failed in %s: %s" % (pane_id, e))
+            time.sleep(0.5)
+
+    hc.append_event({"harness": "hub", "event": "agent.spawn", "agent": a.name, "pane_id": pane_id,
+                     "role": "worker", "parent": parent, "model": a.model, "kind": a.kind,
+                     "summary": hc.redact(task, 120)})
+    status = wait_ready(a.name, a.ready_timeout)
+    result = {"name": a.name, "pane_id": pane_id, "kind": a.kind, "model": a.model,
+              "parent": parent, "status": status, "prompted": False}
+    if status == "blocked":
+        # Startup dialogs (folder trust, login, ...) are a human decision: never auto-answer.
+        result["note"] = ("worker is blocked at startup (folder trust or login dialog?). "
+                          "Ask the user to answer it in pane %s, then `hub send %s ...`" % (pane_id, a.name))
+    elif status not in ("idle", "done"):
+        result["note"] = "agent not ready after %ss; check `hub read %s`" % (a.ready_timeout, a.name)
+    elif prompt:
+        send_prompt(a.name, prompt)
+        result["prompted"] = True
+    out(result)
+    if result.get("note"):
+        sys.exit(4)
+
+
+def wait_ready(name, timeout):
+    """agent.start over the socket returns at once (launch_pending); poll until usable."""
+    deadline = time.time() + timeout
+    status = "unknown"
+    while time.time() < deadline:
+        try:
+            info = hc.herdr_call("agent.get", {"target": name}, timeout=3).get("agent", {})
+        except hc.HerdrError:
+            info = {}
+        status = info.get("agent_status") or "unknown"
+        if not info.get("launch_pending") and status in ("idle", "done", "blocked"):
+            if status != "blocked":
+                return status
+            time.sleep(1.5)  # a transient blocked screen during boot settles quickly
+            again = hc.herdr_call("agent.get", {"target": name}, timeout=3).get("agent", {})
+            return again.get("agent_status") or status
+        time.sleep(0.5)
+    return status
+
+
+def send_prompt(name, text):
+    live, _ = resolve(name)
+    seq = (live or {}).get("state_change_seq")
+    reg_update(name, last_prompt_ts=time.time(), prompt_seq=seq)
+    call("agent.prompt", {"target": name, "text": text}, timeout=30)
+
+
+# ── list / wait / result ─────────────────────────────────────────────────
+
+def snapshot(scope="mine"):
+    _, my_pane = caller_identity()
+    return hs.snapshot(live_agents(), my_pane=my_pane, scope=scope)
+
+
+def cmd_list(a):
+    require_herdr()
+    rows = snapshot("all" if a.all else "mine")
+    if not a.all:
+        rows = [r for r in rows if r["live"] or (time.time() - (r.get("created") or 0)) < 86400]
+    if a.json:
+        return out(rows)
+    if not rows:
+        return print("(no workers; use `hub list --all` to see every agent)")
+    for r in rows:
+        print("%-14s %-7s %-8s %-10s %-16s %s" % (
+            r.get("name") or "-", r["pane_id"], r.get("status"), r.get("role"),
+            (r.get("model") or "-").replace("claude-", ""), (r.get("task") or "")[:60]))
+
+
+def agent_settled(name):
+    live, reg = resolve(name)
+    if not live:
+        return True, "gone", reg
+    status = live.get("agent_status")
+    if status == "blocked":
+        return True, status, reg
+    if status not in SETTLED:
+        return False, status, reg
+    reg = reg or {}
+    last = reg.get("last_prompt_ts")
+    if not last:
+        return True, status, reg
+    res = hs.result_for(live["pane_id"])
+    if res and res.get("ts", 0) >= last:
+        return True, status, reg  # Stop hook saw the end of the turn
+    if reg.get("kind", live.get("agent")) != "claude":
+        return live.get("state_change_seq") != reg.get("prompt_seq"), status, reg
+    return False, status, reg
+
+
+def cmd_wait(a):
+    require_herdr()
+    names = a.names
+    deadline = time.time() + a.timeout
+    while True:
+        states = {n: agent_settled(n) for n in names}
+        done = [n for n, s in states.items() if s[0]]
+        if (a.any and done) or len(done) == len(names):
+            return out({n: {"settled": s[0], "status": s[1]} for n, s in states.items()})
+        if time.time() > deadline:
+            out({n: {"settled": s[0], "status": s[1]} for n, s in states.items()})
+            sys.exit(3)
+        time.sleep(1)
+
+
+def cmd_result(a):
+    require_herdr()
+    live, reg = resolve(a.name)
+    pane = (live or {}).get("pane_id") or (reg or {}).get("pane_id")
+    res = hs.result_for(pane)
+    kind = (reg or {}).get("kind") or (live or {}).get("agent")
+    if res and res.get("message"):
+        stale = bool(reg and reg.get("last_prompt_ts") and res.get("ts", 0) < reg["last_prompt_ts"])
+        if a.json:
+            return out({"name": a.name, "pane_id": pane, "stale": stale, "message": res["message"]})
+        if stale:
+            sys.stderr.write("hub: warning: result predates the last prompt (worker still busy?)\n")
+        return print(res["message"])
+    if live and kind != "claude":  # no hooks for this harness: fall back to the screen
+        r = call("agent.read", {"target": live["pane_id"], "source": "recent-unwrapped", "lines": a.lines})
+        return print(r.get("text") or json.dumps(r))
+    die("no result recorded for %s" % a.name)
+
+
+# ── steering / control ───────────────────────────────────────────────────
+
+def cmd_send(a):
+    require_herdr()
+    live, reg = resolve(a.name)
+    if not live:
+        die("%s is not live" % a.name)
+    text = " ".join(a.text)
+    if a.steer and live.get("agent_status") != "working":
+        sys.stderr.write("hub: note: %s is %s; the message waits for its next tool call "
+                         "(use `hub send` to prompt it now)\n" % (a.name, live.get("agent_status")))
+    if live.get("agent_status") == "working" or a.steer:
+        sender, _ = caller_identity()
+        hp.inbox_put(live["pane_id"], text, sender=sender)
+        hc.append_event({"harness": "hub", "event": "steer.queued", "agent": a.name,
+                         "pane_id": live["pane_id"], "summary": hc.redact(text, 160)})
+        return out({"name": a.name, "delivery": "inbox",
+                    "note": "delivered on the worker's next tool call or before it stops"})
+    if live.get("agent_status") == "blocked":
+        die("%s is blocked on an approval/question; inspect with `hub read %s`" % (a.name, a.name))
+    if reg:
+        send_prompt(a.name, text)
+    else:
+        call("agent.prompt", {"target": live["pane_id"], "text": text}, timeout=30)
+    out({"name": a.name, "delivery": "prompt"})
+
+
+def cmd_read(a):
+    require_herdr()
+    live, _ = resolve(a.name)
+    if not live:
+        die("%s is not live" % a.name)
+    r = call("agent.read", {"target": live["pane_id"], "source": "recent-unwrapped", "lines": a.lines})
+    print(r.get("text") if isinstance(r.get("text"), str) else json.dumps(r, indent=1))
+
+
+def cmd_stop(a):
+    require_herdr()
+    live, reg = resolve(a.name)
+    if not live and not reg:
+        die("unknown agent %s" % a.name)
+    if live and not a.close:
+        call("agent.send_keys", {"target": live["pane_id"], "keys": ["esc"]})
+        return out({"name": a.name, "action": "interrupted"})
+    if not (reg and reg.get("spawned_by_hub")):
+        die("refusing to close %s: not created by hub" % a.name)
+    if live:
+        try:
+            hc.herdr_call("pane.close", {"pane_id": live["pane_id"]})
+        except hc.HerdrError as e:
+            die("close failed: %s" % e)
+    reg_update(a.name, finished=time.time())
+    hc.append_event({"harness": "hub", "event": "agent.closed", "agent": a.name,
+                     "pane_id": (reg or {}).get("pane_id")})
+    out({"name": a.name, "action": "closed"})
+
+
+def cmd_rule(a):
+    hc.ensure_dirs()
+    pf = hc.path("policy.json")
+    pol = hc.read_json(pf, {}) or {}
+    pol.setdefault("rules", [])
+    if a.rule_cmd == "list":
+        return out(hp.load_policy())
+    if a.rule_cmd == "add":
+        rule = {"id": a.id, "action": a.action, "reason": a.reason}
+        for k in ("roles", "agents", "tools"):
+            v = getattr(a, k)
+            if v:
+                rule[k] = v.split(",")
+        if a.match:
+            re.compile(a.match)
+            rule["match"] = a.match
+        if a.outside_cwd:
+            rule["outside_cwd"] = True
+        pol["rules"] = [r for r in pol["rules"] if r.get("id") != a.id] + [rule]
+    elif a.rule_cmd == "rm":
+        pol["rules"] = [r for r in pol["rules"] if r.get("id") != a.id]
+    elif a.rule_cmd == "disable":
+        pol["disable"] = sorted(set(pol.get("disable", [])) | {a.id})
+    elif a.rule_cmd == "enable":
+        pol["disable"] = [d for d in pol.get("disable", []) if d != a.id]
+    hc.write_json(pf, pol)
+    out(hp.load_policy())
+
+
+def cmd_events(a):
+    log = hc.path("events.jsonl")
+    if not os.path.exists(log):
+        return
+    with open(log) as f:
+        lines = f.readlines()[-a.n:]
+        for l in lines:
+            if not a.agent or ('"agent":"%s"' % a.agent) in l:
+                sys.stdout.write(l)
+        while a.follow:
+            l = f.readline()
+            if not l:
+                time.sleep(0.3)
+                continue
+            if not a.agent or ('"agent":"%s"' % a.agent) in l:
+                sys.stdout.write(l)
+                sys.stdout.flush()
+
+
+def cmd_ui(a, module):
+    os.execv(sys.executable, [sys.executable, os.path.join(HUB_ROOT, "lib", module)] + a.rest)
+
+
+def cmd_view(a):
+    """Projection of herdr's agent panel (agent.view.set), driven by hub metadata tokens."""
+    require_herdr()
+    pid = os.environ.get("HERDR_PLUGIN_ID")
+    source = "plugin:%s" % pid if pid else "hub:cli"
+    if a.mode == "reset":
+        return out(call("agent.view.clear", {"source": source}))
+    team = {"op": "any", "filters": [
+        {"op": "eq", "field": {"token": "role"}, "value": "supervisor"},
+        {"op": "eq", "field": {"token": "role"}, "value": "worker"}]}
+    return out(call("agent.view.set", {
+        "source": source, "label": "hub team", "filter": team,
+        "sort": [{"field": "attention", "order": "desc"}, {"field": {"token": "parent"}},
+                 {"field": "pane_order"}]}))
+
+
+def cmd_open(a):
+    """Open a panel as a herdr plugin pane (used by the prefix+o / prefix+O keys)."""
+    import subprocess
+    herdr = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    argv = [herdr, "plugin", "pane", "open", "--plugin", "herdr-hub", "--entrypoint", a.panel]
+    placement = a.placement or ("popup" if a.panel == "board" else "split")
+    argv += ["--placement", placement]
+    if placement == "split":
+        target = os.environ.get("HERDR_ACTIVE_PANE_ID") or os.environ.get("HERDR_PANE_ID")
+        if not target:
+            die("no target pane (HERDR_ACTIVE_PANE_ID/HERDR_PANE_ID unset); use --placement popup")
+        argv += ["--target-pane", target, "--direction", a.direction]
+    r = subprocess.run(argv, capture_output=True, text=True)
+    if r.returncode != 0:
+        die((r.stderr or r.stdout).strip())
+
+
+def cmd_doctor(a):
+    checks = {
+        "inside_herdr": os.environ.get("HERDR_ENV") == "1",
+        "plugin_dirs_env": os.environ.get("CLAUDE_CODE_PLUGIN_DIRS") == PLUGIN_DIR,
+        "state_dir": hc.state_dir(),
+        "python": sys.version.split()[0],
+    }
+    try:
+        hc.herdr_call("ping", {}, timeout=1)
+        checks["herdr_socket"] = True
+    except hc.HerdrError as e:
+        checks["herdr_socket"] = str(e)
+    try:
+        plugins = hc.herdr_call("plugin.list", {}, timeout=2).get("plugins", [])
+        checks["herdr_plugin_linked"] = any(p.get("plugin_id") == "herdr-hub" for p in plugins)
+    except hc.HerdrError as e:
+        checks["herdr_plugin_linked"] = str(e)
+    err = hc.path("hook-errors.log")
+    checks["hook_errors"] = os.path.getsize(err) if os.path.exists(err) else 0
+    out(checks)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="hub", description="herdr-hub orchestration CLI")
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("spawn", help="start a worker agent in a new pane")
+    s.add_argument("name")
+    s.add_argument("--kind", default="claude", help="herdr agent kind: claude, codex, ...")
+    s.add_argument("--model", help="model alias (claude: sonnet/opus/haiku; codex: model id)")
+    s.add_argument("--task", help="short task label shown in panels (defaults to prompt line 1)")
+    s.add_argument("--prompt", help="first prompt to send once the agent is ready")
+    s.add_argument("--prompt-file", help="read the first prompt from a file")
+    s.add_argument("--cwd", help="working directory (default: current)")
+    s.add_argument("--direction", default="auto", choices=["auto", "right", "down"])
+    s.add_argument("--tab", action="store_true", help="new tab instead of a split")
+    s.add_argument("--permission-mode", help="claude --permission-mode for the worker")
+    s.add_argument("--ready-timeout", type=int, default=60, help="seconds to wait for the agent UI")
+    s.epilog = "Native agent args go after `--`, e.g. hub spawn w1 -- --effort high"
+
+    s = sub.add_parser("list", help="workers of this supervisor (or --all agents)")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("wait", help="block until workers finish their turn or get blocked")
+    s.add_argument("names", nargs="+")
+    s.add_argument("--any", action="store_true", help="return when the first one settles")
+    s.add_argument("--timeout", type=int, default=540, help="seconds (default 540; exit 3 on timeout)")
+
+    s = sub.add_parser("result", help="final message of the worker's last turn (from the Stop hook)")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--lines", type=int, default=120)
+
+    s = sub.add_parser("send", help="prompt a worker (idle) or steer it (working)")
+    s.add_argument("name")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--steer", action="store_true", help="always use the steering inbox")
+
+    s = sub.add_parser("steer", help="queue guidance delivered mid-turn via hooks")
+    s.add_argument("name")
+    s.add_argument("text", nargs="+")
+
+    s = sub.add_parser("read", help="recent screen output of an agent")
+    s.add_argument("name")
+    s.add_argument("--lines", type=int, default=80)
+
+    s = sub.add_parser("stop", help="interrupt (esc) a worker, or --close its pane")
+    s.add_argument("name")
+    s.add_argument("--close", action="store_true")
+
+    s = sub.add_parser("rule", help="manage runtime steering rules")
+    rs = s.add_subparsers(dest="rule_cmd")
+    rs.add_parser("list")
+    r = rs.add_parser("add")
+    r.add_argument("id")
+    r.add_argument("--action", default="deny", choices=["deny", "ask", "context"])
+    r.add_argument("--reason", required=True)
+    r.add_argument("--tools")
+    r.add_argument("--roles")
+    r.add_argument("--agents")
+    r.add_argument("--match")
+    r.add_argument("--outside-cwd", action="store_true")
+    for n in ("rm", "disable", "enable"):
+        rs.add_parser(n).add_argument("id")
+
+    s = sub.add_parser("events", help="raw event log (for humans; prefer the panels)")
+    s.add_argument("-n", type=int, default=30)
+    s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("--agent")
+
+    for ui in ("board", "activity"):
+        s = sub.add_parser(ui, help="%s panel (TUI)" % ui)
+        s.add_argument("rest", nargs=argparse.REMAINDER)
+    s = sub.add_parser("open", help="open a panel as a herdr plugin pane")
+    s.add_argument("panel", choices=["board", "activity"])
+    s.add_argument("--placement", choices=["popup", "split", "tab", "overlay", "zoomed"])
+    s.add_argument("--direction", default="down", choices=["right", "down"])
+
+    s = sub.add_parser("view", help="herdr agent panel: only hub team, or reset")
+    s.add_argument("mode", choices=["team", "reset"])
+    sub.add_parser("doctor", help="check the installation")
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra = []
+    if argv[:1] == ["spawn"] and "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    a.agent_args = extra
+    if a.cmd == "steer":
+        a.steer = True
+        return cmd_send(a)
+    handlers = {"spawn": cmd_spawn, "list": cmd_list, "wait": cmd_wait, "result": cmd_result,
+                "send": cmd_send, "read": cmd_read, "stop": cmd_stop, "rule": cmd_rule,
+                "events": cmd_events, "doctor": cmd_doctor, "view": cmd_view, "open": cmd_open,
+                "board": lambda x: cmd_ui(x, "board.py"),
+                "activity": lambda x: cmd_ui(x, "activity.py")}
+    if a.cmd not in handlers:
+        ap.print_help()
+        return 0
+    return handlers[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
