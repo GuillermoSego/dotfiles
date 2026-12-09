@@ -35,6 +35,14 @@ previous_agent = ["prefix+comma"]
 
 # Lazygit en popup sobre el layout actual (igual que prefix g en tmux).
 # Sale con q.
+# Saltar al siguiente agente que necesita input: blocked primero, luego done.
+# Repetir cicla entre ellos. herdr no trae esta acción nativa (next_agent
+# recorre todos), así que la resuelve un script sobre la CLI.
+[[keys.command]]
+key     = "prefix+i"
+type    = "shell"
+command = "$HOME/.config/herdr/scripts/next-attention.sh"
+
 [[keys.command]]
 key     = "prefix+g"
 type    = "popup"
@@ -77,11 +85,17 @@ peach         = "#ffbd5e"
 tab_bar_position = "bottom"     # tabs abajo, como la status bar de tmux
 agent_panel_sort = "priority"   # los agentes blocked/done primero
 tab_bar_right = [
+  # "workspace › tarea del agente": contexto con la sidebar cerrada (prefix b)
+  { type = "command", command = "$HOME/.config/herdr/scripts/status.sh", interval_seconds = 1, timeout_seconds = 2 },
   { type = "zoom" },
   { type = "datetime", format = "%H:%M" },
-  { type = "hostname" },
 ]
 tab_bar_right_separator = " │ "
+
+# Más contexto sin sidebar: etiqueta del agente en el borde de cada split y
+# workspace/tab en el título de la pestaña de Terminal.app.
+show_agent_labels_on_pane_borders = true
+window_title = "herdr: {workspace} · {tab}"
 
 # Notificación del sistema cuando un agente en background termina o te necesita
 [ui.toast]

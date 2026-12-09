@@ -29,6 +29,8 @@ link "nvim/.config/nvim" "$HOME/.config/nvim"
 link "zsh/.zshrc"        "$HOME/.zshrc"
 link "tmux/.tmux.conf"   "$HOME/.tmux.conf"
 link "herdr/.config/herdr/config.toml" "$HOME/.config/herdr/config.toml"
+chmod +x "$REPO_DIR"/herdr/.config/herdr/scripts/*.sh
+link "herdr/.config/herdr/scripts"     "$HOME/.config/herdr/scripts"
 
 # Skills de Claude Code: se enlaza cada skill por separado (nunca ~/.claude
 # entero, que guarda historial, sesiones y credenciales).
