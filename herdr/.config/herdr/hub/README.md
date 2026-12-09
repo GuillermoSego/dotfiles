@@ -63,8 +63,13 @@ hub steer w1 "…"                         # siempre por inbox (a mitad de turno
 hub read w1 · hub stop w1 [--close] · hub rule … · hub view team|reset · hub open board|activity · hub doctor
 ```
 
-- **Layout**: el primer worker divide al supervisor hacia la derecha y los siguientes se apilan abajo.
-  `--tab` crea una pestaña.
+- **Layout** (`--layout auto|split|tab`, o la variable `HUB_LAYOUT`; por defecto `auto`):
+  - `auto`: el primer worker divide al supervisor hacia la derecha y el segundo se apila debajo. A partir
+    del tercero, cada worker se abre en **su propia tab** (con su nombre y sin robar el foco) para que los
+    panes no se vuelvan diminutos. El límite de splits se ajusta con `HUB_MAX_SPLITS` (por defecto 2).
+    Solo cuentan los workers vivos de la tab del supervisor: al cerrar uno se libera su hueco.
+  - `split`: siempre en splits. `tab`: siempre en tabs. `--tab` o `--direction right|down` fuerzan la
+    colocación de un worker concreto.
 - **Jerarquía**: cada worker recibe en su entorno `HUB_AGENT`, `HUB_ROLE=worker`, `HUB_PARENT`,
   `HUB_PARENT_PANE`, `HUB_TASK` y `HUB_MODEL`. El pane que hace `spawn` queda marcado como `supervisor`.
 - **Detección de fin de turno**: herdr reporta un estado asentado y además el hook Stop escribió un resultado

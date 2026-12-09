@@ -30,6 +30,8 @@ permission rules such as `Bash(hub:*)` match and the user is not prompted for ea
 | Runtime rules | `hub rule list` · `hub rule add <id> --tools Bash --match 'regex' --action deny --reason "..." [--agents w1] [--roles worker]` |
 
 Names: `[a-z][a-z0-9_-]{0,31}`, unique among live agents.
+Layout is automatic: the first two workers split beside you, the rest open in their own tabs.
+Only pass `--tab` / `--layout` if the user asks for a specific arrangement.
 
 ## Workflow
 

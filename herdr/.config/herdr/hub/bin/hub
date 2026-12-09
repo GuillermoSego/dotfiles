@@ -92,20 +92,58 @@ def caller_identity():
 
 # ── spawn ────────────────────────────────────────────────────────────────
 
-def pick_split_target(parent_pane, direction):
-    """First worker splits the supervisor to the right; later ones stack down."""
-    if direction != "auto":
-        return parent_pane, direction
-    live = {a.get("name") for a in live_agents()}
-    workers = []
+DEFAULT_MAX_SPLITS = 2
+
+
+def choose_placement(layout, max_splits, parent_pane, parent_tab, split_workers, direction="auto"):
+    """Decide where a new worker goes. Pure function (unit-tested).
+
+    layout:        auto | split | tab
+    split_workers: live workers of this supervisor that sit in split panes,
+                   as [{"pane_id", "tab_id", "created"}]
+    Returns ("tab", None, None) or ("split", target_pane, "right"|"down").
+
+    auto: the first worker splits the supervisor to the right, the next ones
+    stack down in that column, up to max_splits workers in the supervisor's
+    tab; any further worker opens in its own tab so panes never get too small.
+    """
+    if layout == "tab":
+        return "tab", None, None
+    if direction in ("right", "down"):
+        return "split", parent_pane, direction
+    same_tab = sorted((w for w in split_workers if not parent_tab or w.get("tab_id") == parent_tab),
+                      key=lambda w: w.get("created") or 0)
+    if layout == "auto" and len(same_tab) >= max_splits:
+        return "tab", None, None
+    if same_tab:
+        return "split", same_tab[-1]["pane_id"], "down"
+    return "split", parent_pane, "right"
+
+
+def plan_placement(a, parent_pane):
+    if a.tab:
+        return "tab", None, None
+    layout = a.layout or os.environ.get("HUB_LAYOUT") or "auto"
+    if layout not in ("auto", "split", "tab"):
+        die("invalid layout %r (auto, split, tab)" % layout)
+    try:
+        max_splits = int(os.environ.get("HUB_MAX_SPLITS") or DEFAULT_MAX_SPLITS)
+    except ValueError:
+        max_splits = DEFAULT_MAX_SPLITS
+    live = {x.get("name"): x for x in live_agents() if x.get("name")}
+    parent_tab = os.environ.get("HERDR_TAB_ID")
+    for x in live.values():
+        if x.get("pane_id") == parent_pane:
+            parent_tab = x.get("tab_id") or parent_tab
+    split_workers = []
     for f in os.listdir(hc.path("agents")):
         r = hc.read_json(hc.path("agents", f)) or {}
-        if r.get("parent_pane") == parent_pane and r.get("name") in live:
-            workers.append(r)
-    if workers:
-        workers.sort(key=lambda r: r.get("created", 0))
-        return workers[-1]["pane_id"], "down"
-    return parent_pane, "right"
+        if (r.get("parent_pane") == parent_pane and r.get("name") in live
+                and r.get("placement", "split") == "split"):
+            w = live[r["name"]]
+            split_workers.append({"pane_id": w["pane_id"], "tab_id": w.get("tab_id"),
+                                  "created": r.get("created")})
+    return choose_placement(layout, max_splits, parent_pane, parent_tab, split_workers, a.direction)
 
 
 def mark_supervisor(pane):
@@ -143,12 +181,12 @@ def cmd_spawn(a):
     if os.environ.get("HUB_STATE_DIR"):  # keep test/alt state dirs isolated
         env["HUB_STATE_DIR"] = os.environ["HUB_STATE_DIR"]
 
-    if a.tab:
+    placement, target, direction = plan_placement(a, parent_pane)
+    if placement == "tab":
         res = call("tab.create", {"workspace_id": os.environ.get("HERDR_WORKSPACE_ID"), "cwd": cwd,
                                   "label": a.name, "env": env, "focus": False})
         pane_id = res["root_pane"]["pane_id"]
     else:
-        target, direction = pick_split_target(parent_pane, a.direction)
         res = call("pane.split", {"target_pane_id": target, "direction": direction, "cwd": cwd,
                                   "env": env, "focus": False})
         pane_id = res["pane"]["pane_id"]
@@ -167,7 +205,8 @@ def cmd_spawn(a):
     args += a.agent_args or []
 
     reg = reg_update(a.name, name=a.name, kind=a.kind, model=a.model, task=task, cwd=cwd,
-                     pane_id=pane_id, parent=parent, parent_pane=parent_pane, created=time.time(),
+                     pane_id=pane_id, placement=placement, parent=parent, parent_pane=parent_pane,
+                     created=time.time(),
                      spawned_by_hub=True, last_prompt_ts=None, finished=None)
     if parent_pane:
         mark_supervisor(parent_pane)
@@ -188,7 +227,7 @@ def cmd_spawn(a):
                      "role": "worker", "parent": parent, "model": a.model, "kind": a.kind,
                      "summary": hc.redact(task, 120)})
     status = wait_ready(a.name, a.ready_timeout)
-    result = {"name": a.name, "pane_id": pane_id, "kind": a.kind, "model": a.model,
+    result = {"name": a.name, "pane_id": pane_id, "placement": placement, "kind": a.kind, "model": a.model,
               "parent": parent, "status": status, "prompted": False}
     if status == "blocked":
         # Startup dialogs (folder trust, login, ...) are a human decision: never auto-answer.
@@ -486,6 +525,9 @@ def main(argv=None):
     s.add_argument("--cwd", help="working directory (default: current)")
     s.add_argument("--direction", default="auto", choices=["auto", "right", "down"])
     s.add_argument("--tab", action="store_true", help="new tab instead of a split")
+    s.add_argument("--layout", choices=["auto", "split", "tab"],
+                   help="auto (default; env HUB_LAYOUT): splits for the first HUB_MAX_SPLITS=2 "
+                        "workers, then one tab per worker · split: always split · tab: always tab")
     s.add_argument("--permission-mode", help="claude --permission-mode for the worker")
     s.add_argument("--ready-timeout", type=int, default=60, help="seconds to wait for the agent UI")
     s.epilog = "Native agent args go after `--`, e.g. hub spawn w1 -- --effort high"
