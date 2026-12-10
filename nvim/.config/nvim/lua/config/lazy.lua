@@ -1559,7 +1559,8 @@ require("lazy").setup({
             code = { enabled = true },
             bullet = { enabled = true },
             checkbox = { enabled = true },
-            table = { enabled = true },
+            -- Sin bordes superior/inferior: quedarían sueltos al ocultar una tabla
+            pipe_table = { style = "normal" },
             link = { enabled = true },
         },
         keys = {
