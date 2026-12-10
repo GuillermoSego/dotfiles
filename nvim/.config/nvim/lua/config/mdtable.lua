@@ -11,33 +11,62 @@ local function char(c, hl)
   return { c = c, hl = hl, w = width_of(c) }
 end
 
--- Grupos con los que se ve el carácter en el buffer; nil si está oculto
-local function style_at(buf, row, col)
-  local groups, link = { "Normal" }, false
-  for _, cap in ipairs(vim.treesitter.get_captures_at_pos(buf, row, col)) do
-    local name, meta = cap.capture, cap.metadata or {}
-    if meta.conceal or (meta[cap.id] and meta[cap.id].conceal) then return nil end
-    if name ~= "spell" and name ~= "nospell" and name ~= "conceal" then
-      table.insert(groups, "@" .. name .. "." .. cap.lang)
-      -- Los mismos añadidos que pone render-markdown
-      if name == "markup.raw" and cap.lang == "markdown_inline" then
-        table.insert(groups, "RenderMarkdownCodeInline")
-      elseif name == "markup.link.label" then
-        table.insert(groups, "RenderMarkdownLink")
-        link = true
+-- Estilo de cada byte de las líneas first..last (base 1), como lo pinta el
+-- buffer: styles[fila0][col0] = { groups = {...}, link = bool, hidden = bool }.
+-- Una sola pasada por árbol de treesitter en lugar de consultar cada carácter.
+local function table_styles(buf, lines, first, last)
+  local styles = {}
+  local parser = vim.treesitter.get_parser(buf, "markdown", { error = false })
+  if not parser then return styles end
+  parser:parse({ first - 1, last })
+  parser:for_each_tree(function(tstree, ltree)
+    local lang = ltree:lang()
+    local query = vim.treesitter.query.get(lang, "highlights")
+    if not query then return end
+    for id, node, meta in query:iter_captures(tstree:root(), buf, first - 1, last) do
+      local name = query.captures[id]
+      local hidden = meta.conceal or (meta[id] and meta[id].conceal)
+      if hidden or (name ~= "spell" and name ~= "nospell" and name ~= "conceal") then
+        local groups = { "@" .. name .. "." .. lang }
+        -- Los mismos añadidos que pone render-markdown
+        if name == "markup.raw" and lang == "markdown_inline" then
+          table.insert(groups, "RenderMarkdownCodeInline")
+        elseif name == "markup.link.label" then
+          table.insert(groups, "RenderMarkdownLink")
+        end
+        local sr, sc, er, ec = node:range()
+        for row = math.max(sr, first - 1), math.min(er, last - 1) do
+          local row_styles = styles[row] or {}
+          styles[row] = row_styles
+          local from = row == sr and sc or 0
+          local to = math.min(row == er and ec or math.huge, #lines[row + 1])
+          for col = from, to - 1 do
+            local entry = row_styles[col] or { groups = { "Normal" } }
+            row_styles[col] = entry
+            if hidden then
+              entry.hidden = true
+            else
+              vim.list_extend(entry.groups, groups)
+              if name == "markup.link.label" then entry.link = true end
+            end
+          end
+        end
       end
     end
-  end
-  return groups, link
+  end)
+  return styles
 end
 
-local function cell_chars(buf, row, line, from, to)
+local NORMAL = { groups = { "Normal" } }
+
+local function cell_chars(row_styles, line, from, to)
   local text = line:sub(from, to)
   local lead = #text:match("^%s*")
   text = vim.trim(text)
   local out, col, in_link = {}, from - 1 + lead, false
   for _, c in ipairs(vim.fn.split(text, "\\zs")) do
-    local hl, link = style_at(buf, row, col)
+    local entry = row_styles[col] or NORMAL
+    local hl, link = not entry.hidden and entry.groups or nil, entry.link
     -- "\|" es un pipe literal: se oculta la barra y se conserva el pipe
     if c == "\\" and line:sub(col + 2, col + 2) == "|" then
       hl = nil
@@ -59,7 +88,7 @@ local function cell_chars(buf, row, line, from, to)
 end
 
 -- Celdas de la línea `row` (base 0), cada una como lista de caracteres
-local function split_row(buf, row, line)
+local function split_row(row_styles, line)
   local pipes = {}
   for pos in line:gmatch("()|") do
     if line:sub(pos - 1, pos - 1) ~= "\\" then table.insert(pipes, pos) end
@@ -71,7 +100,7 @@ local function split_row(buf, row, line)
 
   local cells = {}
   for i = 1, #pipes - 1 do
-    cells[i] = cell_chars(buf, row, line, pipes[i] + 1, pipes[i + 1] - 1)
+    cells[i] = cell_chars(row_styles, line, pipes[i] + 1, pipes[i + 1] - 1)
   end
   return cells
 end
@@ -94,11 +123,10 @@ local function table_at(lines, lnum)
 end
 
 local function read_rows(buf, lines, first, last)
-  local parser = vim.treesitter.get_parser(buf, "markdown", { error = false })
-  if parser then parser:parse(true) end
+  local styles = table_styles(buf, lines, first, last)
   local rows = {}
   for i = first, last do
-    if i ~= first + 1 then table.insert(rows, split_row(buf, i - 1, lines[i])) end
+    if i ~= first + 1 then table.insert(rows, split_row(styles[i - 1] or {}, lines[i])) end
   end
   return rows
 end
@@ -189,7 +217,7 @@ function M.render(rows, available)
         table.insert(chunks, { " ", "Normal" })
         local text, hl = "", nil
         for _, ch in ipairs(part) do
-          if hl and not vim.deep_equal(hl, ch.hl) then
+          if hl and hl ~= ch.hl then
             table.insert(chunks, { text, hl })
             text = ""
           end
@@ -275,45 +303,81 @@ local function tables(lines)
   return found
 end
 
-function M.refresh(buf)
-  if not vim.api.nvim_buf_is_valid(buf) then return end
-  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  local win = vim.fn.bufwinid(buf)
-  if win == -1 or vim.wo[win].conceallevel < 2 then return end
-  if win == vim.api.nvim_get_current_win() and vim.fn.mode():match("^[iR]") then return end
+-- Por buffer: lo calculado para el texto (changedtick) y ancho actuales, y lo
+-- último que se dibujó. Mover el cursor solo reacomoda extmarks ya hechos.
+local cache = {}
 
-  local info = vim.fn.getwininfo(win)[1]
-  local available = info.width - info.textoff
-  local cursor = vim.api.nvim_win_get_cursor(win)[1]
+local function layout(buf, available)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local c = cache[buf]
+  if c and c.tick == tick and c.available == available then return c end
+
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local inside = false
-
+  -- Lo ya dibujado sirve solo si el ancho es el mismo
+  local old = c and c.available == available and c.rendered or {}
+  local rendered, wide = {}, {}
   for _, t in ipairs(tables(lines)) do
     local widest = 0
     for i = t.first, t.last do widest = math.max(widest, width_of(lines[i])) end
-    -- El ancla es la línea de después (o la de antes si la tabla cierra el archivo)
-    local below = t.last < #lines
-    local editing = cursor >= t.first and cursor <= t.last
-    if editing and widest > available then inside = true end
-    if widest > available and not editing and (below or t.first > 1) then
-      local virt = M.render(read_rows(buf, lines, t.first, t.last), available)
-      vim.api.nvim_buf_set_extmark(buf, ns, t.first - 1, 0, {
-        end_row = t.last - 1,
-        conceal_lines = "",
-      })
-      vim.api.nvim_buf_set_extmark(buf, ns, below and t.last or t.first - 2, 0, {
-        virt_lines = virt,
-        virt_lines_above = below,
-      })
+    if widest > available then
+      -- Las tablas que no cambiaron se reutilizan aunque se edite otra parte
+      local key = table.concat(lines, "\n", t.first, t.last)
+      t.virt = old[key] or M.render(read_rows(buf, lines, t.first, t.last), available)
+      t.below = t.last < #lines -- ancla después de la tabla, o antes si cierra el archivo
+      rendered[key] = t.virt
+      table.insert(wide, t)
+    end
+  end
+  c = { tick = tick, available = available, wide = wide, rendered = rendered, drawn = c and c.drawn }
+  cache[buf] = c
+  return c
+end
+
+function M.refresh(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then return end
+  local win = vim.fn.bufwinid(buf)
+  local insert = win == vim.api.nvim_get_current_win() and vim.fn.mode():match("^[iR]")
+  if win == -1 or vim.wo[win].conceallevel < 2 or insert then
+    if cache[buf] and cache[buf].drawn then
+      vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+      cache[buf].drawn = nil
+    end
+    return
+  end
+
+  local info = vim.fn.getwininfo(win)[1]
+  local c = layout(buf, info.width - info.textoff)
+  local cursor = vim.api.nvim_win_get_cursor(win)[1]
+  local inside = 0
+  for i, t in ipairs(c.wide) do
+    if cursor >= t.first and cursor <= t.last then inside = i end
+  end
+
+  -- Solo se redibuja si cambió el texto, el ancho o la tabla bajo el cursor
+  local state = c.tick .. ":" .. c.available .. ":" .. inside
+  if c.drawn ~= state then
+    c.drawn = state
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    for i, t in ipairs(c.wide) do
+      if i ~= inside and (t.below or t.first > 1) then
+        vim.api.nvim_buf_set_extmark(buf, ns, t.first - 1, 0, {
+          end_row = t.last - 1,
+          conceal_lines = "",
+        })
+        vim.api.nvim_buf_set_extmark(buf, ns, t.below and t.last or t.first - 2, 0, {
+          virt_lines = t.virt,
+          virt_lines_above = t.below,
+        })
+      end
     end
   end
 
   -- Dentro de una tabla ancha el markdown original se lee mejor sin wrap.
   -- Solo se cambia al entrar, para respetar <leader>tw.
-  if inside and not vim.w[win].mdtable_unwrapped and vim.wo[win].wrap then
+  if inside > 0 and not vim.w[win].mdtable_unwrapped and vim.wo[win].wrap then
     vim.w[win].mdtable_unwrapped = true
     vim.wo[win][0].wrap = false
-  elseif not inside and vim.w[win].mdtable_unwrapped then
+  elseif inside == 0 and vim.w[win].mdtable_unwrapped then
     vim.w[win].mdtable_unwrapped = nil
     vim.wo[win][0].wrap = true
   end
@@ -321,19 +385,29 @@ end
 
 function M.attach(buf)
   local group = vim.api.nvim_create_augroup("mdtable_" .. buf, { clear = true })
-  vim.api.nvim_create_autocmd(
-    { "BufWinEnter", "CursorMoved", "TextChanged", "InsertEnter", "ModeChanged", "WinResized" },
-    {
-      group = group,
-      buffer = buf,
-      callback = function()
-        M.refresh(buf)
-        -- render-markdown cambia conceallevel con un pequeño retraso
-        vim.defer_fn(function() M.refresh(buf) end, 150)
-      end,
-    }
-  )
-  vim.defer_fn(function() M.refresh(buf) end, 300)
+  local timer = vim.uv.new_timer()
+  local function later(ms)
+    timer:stop()
+    timer:start(ms, 0, vim.schedule_wrap(function() M.refresh(buf) end))
+  end
+  local function now() M.refresh(buf) end
+  local on = function(events, callback)
+    vim.api.nvim_create_autocmd(events, { group = group, buffer = buf, callback = callback })
+  end
+
+  -- Mover el cursor es barato: solo reacomoda lo ya calculado
+  on("CursorMoved", now)
+  -- Editar o redimensionar recalcula, una vez que se deja de hacerlo
+  on({ "TextChanged", "WinResized" }, function() later(150) end)
+  -- render-markdown cambia conceallevel con un pequeño retraso al cambiar de modo
+  on({ "BufWinEnter", "ModeChanged" }, function() now(); later(150) end)
+  on({ "BufWipeout", "BufDelete" }, function()
+    timer:stop()
+    if not timer:is_closing() then timer:close() end
+    cache[buf] = nil
+    vim.api.nvim_del_augroup_by_id(group)
+  end)
+  later(300)
 end
 
 return M
