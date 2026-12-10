@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(HUB_ROOT, "lib"))
 import hub_common as hc  # noqa: E402
 import hub_policy as hp  # noqa: E402
 import hub_state as hs  # noqa: E402
+import hub_worktree as hw  # noqa: E402
 
 PLUGIN_DIR = os.path.join(HUB_ROOT, "claude-plugin")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -146,15 +147,72 @@ def plan_placement(a, parent_pane):
     return choose_placement(layout, max_splits, parent_pane, parent_tab, split_workers, a.direction)
 
 
+def shared_checkout_editors(parent_pane, top):
+    """Live editing workers of this supervisor working directly in the repo's main checkout."""
+    if not top:
+        return 0
+    live = {x.get("name") for x in live_agents() if x.get("name")}
+    n = 0
+    for r in hs.registry().values():
+        if (r.get("name") in live and r.get("parent_pane") == parent_pane and r.get("repo") == top
+                and not r.get("readonly") and not r.get("worktree")):
+            n += 1
+    return n
+
+
 def mark_supervisor(pane):
     roles = hc.path("roles")
     os.makedirs(roles, mode=0o700, exist_ok=True)
     with open(os.path.join(roles, hc.pane_key(pane)), "w") as f:
         f.write("supervisor")
     try:
-        hc.report_metadata(pane, tokens={"role": "supervisor"})
+        hc.report_metadata(pane, tokens=hc.tree_tokens("supervisor", pane))
     except hc.HerdrError:
         pass
+    ensure_view()
+
+
+VIEW_LABEL = "hub tree"
+VIEW_SORT = [{"field": {"token": "family"}}, {"field": {"token": "depth"}},
+             {"field": "attention", "order": "desc"}, {"field": "workspace_order"},
+             {"field": "tab_order"}, {"field": "pane_order"}]
+
+
+def ensure_view():
+    """Agent panel as a tree: each supervisor followed by its workers.
+
+    Prefer the plugin source (cleared if the plugin is disabled); fall back to
+    a CLI source when the herdr plugin is not linked.
+    """
+    pid = os.environ.get("HERDR_PLUGIN_ID") or "herdr-hub"
+    for source in ("plugin:%s" % pid, "hub:cli"):
+        try:
+            return hc.herdr_call("agent.view.set", {"source": source, "label": VIEW_LABEL,
+                                                    "sort": VIEW_SORT}, timeout=3)
+        except hc.HerdrError:
+            continue
+    return None
+
+
+def republish_tree():
+    """Re-send tree tokens for live hub teams (pane metadata is lost on server restart)."""
+    live = {x.get("name"): x for x in live_agents() if x.get("name")}
+    live_panes = {x["pane_id"] for x in live_agents()}
+    sups = set()
+    for r in hs.registry().values():
+        w = live.get(r.get("name"))
+        if not w or not r.get("parent_pane"):
+            continue
+        try:
+            hc.report_metadata(w["pane_id"], tokens=hc.tree_tokens("worker", r["parent_pane"]))
+        except hc.HerdrError:
+            pass
+        sups.add(r["parent_pane"])
+    for pane in sups & live_panes:
+        try:
+            hc.report_metadata(pane, tokens=hc.tree_tokens("supervisor", pane))
+        except hc.HerdrError:
+            pass
 
 
 def cmd_spawn(a):
@@ -173,16 +231,47 @@ def cmd_spawn(a):
             prompt = f.read()
     task = a.task or (prompt.strip().splitlines()[0][:120] if prompt else None)
 
+    readonly = a.readonly or a.permission_mode == "plan"
+    top = hw.repo_top(cwd)
+    wt_mode = a.worktree or os.environ.get("HUB_WORKTREE") or "auto"
+    use_wt = hw.decide(wt_mode, bool(top), readonly, shared_checkout_editors(parent_pane, top))
+    wt = None
+    if use_wt:
+        hw.ensure_excluded(top)
+        branch, wpath = hw.plan(top, a.name)
+        wt = {"branch": branch, "path": wpath, "top": top}
+        rel = os.path.relpath(cwd, top)
+        cwd = os.path.normpath(os.path.join(wpath, rel)) if not rel.startswith("..") else wpath
+        if prompt:
+            prompt += ("\n\n[herdr-hub] You work in an isolated git worktree: %s (branch %s), "
+                       "created from the last commit, so uncommitted changes of the main checkout "
+                       "are not here. Edit files only inside it; your changes are collected "
+                       "automatically when you finish." % (cwd, branch))
+
     env = {"HUB_AGENT": a.name, "HUB_ROLE": "worker", "HUB_PARENT": parent or "",
-           "HUB_PARENT_PANE": parent_pane or "", "HUB_TASK": task or "", "HUB_MODEL": a.model or "",
-           "HUB_HARNESS": a.kind}
+           "HUB_PARENT_PANE": parent_pane or "", "HUB_FAMILY": parent_pane or "",
+           "HUB_TASK": task or "", "HUB_MODEL": a.model or "", "HUB_HARNESS": a.kind}
     if a.kind == "claude":
         env["CLAUDE_CODE_PLUGIN_DIRS"] = PLUGIN_DIR
     if os.environ.get("HUB_STATE_DIR"):  # keep test/alt state dirs isolated
         env["HUB_STATE_DIR"] = os.environ["HUB_STATE_DIR"]
 
-    placement, target, direction = plan_placement(a, parent_pane)
-    if placement == "tab":
+    placement, target, direction = ("worktree", None, None) if wt else plan_placement(a, parent_pane)
+    if wt:
+        # herdr nests a worktree workspace under the repo's workspace in the sidebar.
+        res = call("worktree.create", {"cwd": wt["top"], "branch": wt["branch"], "path": wt["path"],
+                                       "label": a.name, "focus": False}, timeout=60)
+        wt["workspace_id"] = res["workspace"]["workspace_id"]
+        root = res["root_pane"]["pane_id"]
+        # worktree.create has no env: open the worker pane with env, drop the bare root pane
+        res = call("pane.split", {"target_pane_id": root, "direction": "right", "cwd": cwd,
+                                  "env": env, "focus": False})
+        pane_id = res["pane"]["pane_id"]
+        try:
+            hc.herdr_call("pane.close", {"pane_id": root}, timeout=3)
+        except hc.HerdrError:
+            pass
+    elif placement == "tab":
         res = call("tab.create", {"workspace_id": os.environ.get("HERDR_WORKSPACE_ID"), "cwd": cwd,
                                   "label": a.name, "env": env, "focus": False})
         pane_id = res["root_pane"]["pane_id"]
@@ -206,7 +295,7 @@ def cmd_spawn(a):
 
     reg = reg_update(a.name, name=a.name, kind=a.kind, model=a.model, task=task, cwd=cwd,
                      pane_id=pane_id, placement=placement, parent=parent, parent_pane=parent_pane,
-                     created=time.time(),
+                     created=time.time(), repo=top, readonly=readonly, worktree=wt, merged=None,
                      spawned_by_hub=True, last_prompt_ts=None, finished=None)
     if parent_pane:
         mark_supervisor(parent_pane)
@@ -227,8 +316,16 @@ def cmd_spawn(a):
                      "role": "worker", "parent": parent, "model": a.model, "kind": a.kind,
                      "summary": hc.redact(task, 120)})
     status = wait_ready(a.name, a.ready_timeout)
+    try:  # hooks also publish these; this covers harnesses without hub hooks (codex)
+        hc.report_metadata(pane_id, tokens=hc.tree_tokens("worker", parent_pane), title=task)
+    except hc.HerdrError:
+        pass
+    ensure_view()
     result = {"name": a.name, "pane_id": pane_id, "placement": placement, "kind": a.kind, "model": a.model,
               "parent": parent, "status": status, "prompted": False}
+    if wt:
+        result["worktree"] = {"branch": wt["branch"], "path": cwd,
+                              "note": "isolated checkout; collect with `hub merge %s`" % a.name}
     if status == "blocked":
         # Startup dialogs (folder trust, login, ...) are a human decision: never auto-answer.
         result["note"] = ("worker is blocked at startup (folder trust or login dialog?). "
@@ -286,10 +383,13 @@ def cmd_list(a):
         return out(rows)
     if not rows:
         return print("(no workers; use `hub list --all` to see every agent)")
+    reg = hs.registry()
     for r in rows:
-        print("%-14s %-7s %-8s %-10s %-16s %s" % (
+        wt = (reg.get(r.get("name")) or {}).get("worktree")
+        print("%-14s %-7s %-8s %-10s %-16s %s%s" % (
             r.get("name") or "-", r["pane_id"], r.get("status"), r.get("role"),
-            (r.get("model") or "-").replace("claude-", ""), (r.get("task") or "")[:60]))
+            (r.get("model") or "-").replace("claude-", ""), (r.get("task") or "")[:60],
+            "  [%s]" % wt["branch"] if wt else ""))
 
 
 def agent_settled(name):
@@ -393,15 +493,74 @@ def cmd_stop(a):
         return out({"name": a.name, "action": "interrupted"})
     if not (reg and reg.get("spawned_by_hub")):
         die("refusing to close %s: not created by hub" % a.name)
-    if live:
-        try:
-            hc.herdr_call("pane.close", {"pane_id": live["pane_id"]})
-        except hc.HerdrError as e:
-            die("close failed: %s" % e)
+    wt = reg.get("worktree")
+    if wt and not hw.has_work(wt["path"], wt["branch"], wt["top"]):
+        drop_worktree(reg, live)  # nothing to collect: remove workspace, checkout and branch
+        note = "worktree removed (no changes)"
+    else:
+        if live:
+            try:
+                hc.herdr_call("pane.close", {"pane_id": live["pane_id"]})
+            except hc.HerdrError as e:
+                die("close failed: %s" % e)
+        note = ("worktree kept with unmerged work: `hub merge %s` or `hub discard %s --yes`"
+                % (a.name, a.name)) if wt else None
     reg_update(a.name, finished=time.time())
     hc.append_event({"harness": "hub", "event": "agent.closed", "agent": a.name,
                      "pane_id": (reg or {}).get("pane_id")})
-    out({"name": a.name, "action": "closed"})
+    out({k: v for k, v in {"name": a.name, "action": "closed", "note": note}.items() if v})
+
+
+def drop_worktree(reg, live):
+    """Close the worker's worktree workspace (herdr) and remove checkout + branch (git)."""
+    wt = reg["worktree"]
+    try:
+        hc.herdr_call("worktree.remove", {"workspace_id": wt.get("workspace_id"), "force": True},
+                      timeout=30)
+    except hc.HerdrError:
+        if live:
+            try:
+                hc.herdr_call("pane.close", {"pane_id": live["pane_id"]})
+            except hc.HerdrError:
+                pass
+    hw.remove(wt["top"], wt["path"], wt["branch"])
+
+
+def cmd_merge(a):
+    """Collect a worktree worker's changes into the main checkout (staged, not committed)."""
+    require_herdr()
+    live, reg = resolve(a.name)
+    if not reg or not reg.get("worktree"):
+        die("%s has no worktree (it edited the main checkout directly)" % a.name)
+    if live and live.get("agent_status") == "working":
+        die("%s is still working; `hub wait %s` first" % (a.name, a.name))
+    wt = reg["worktree"]
+    try:
+        hw.commit_pending(wt["path"], a.name)
+        stat = hw.squash_into(wt["top"], wt["branch"])
+    except hw.GitError as e:
+        die("merge of %s failed, main checkout left untouched: %s" % (a.name, e))
+    if not a.keep:
+        drop_worktree(reg, live)
+        reg_update(a.name, finished=time.time())
+    reg_update(a.name, merged=time.time())
+    hc.append_event({"harness": "hub", "event": "agent.merged", "agent": a.name,
+                     "summary": hc.redact(stat.splitlines()[-1] if stat else "no changes", 120)})
+    out({"name": a.name, "action": "merged", "staged_in": wt["top"], "stat": stat or "(no changes)",
+         "note": "changes are staged, not committed: review with `git diff --cached`"})
+
+
+def cmd_discard(a):
+    require_herdr()
+    live, reg = resolve(a.name)
+    if not reg or not reg.get("worktree"):
+        die("%s has no worktree" % a.name)
+    if not a.yes:
+        die("this deletes %s's worktree and branch %s with all its work; re-run with --yes"
+            % (a.name, reg["worktree"]["branch"]))
+    drop_worktree(reg, live)
+    reg_update(a.name, finished=time.time())
+    out({"name": a.name, "action": "discarded"})
 
 
 def cmd_rule(a):
@@ -457,19 +616,18 @@ def cmd_ui(a, module):
 
 
 def cmd_view(a):
-    """Projection of herdr's agent panel (agent.view.set), driven by hub metadata tokens."""
+    """Agent panel projection: `tree` (supervisor → workers) or `reset` to herdr's default."""
     require_herdr()
-    pid = os.environ.get("HERDR_PLUGIN_ID")
-    source = "plugin:%s" % pid if pid else "hub:cli"
     if a.mode == "reset":
-        return out(call("agent.view.clear", {"source": source}))
-    team = {"op": "any", "filters": [
-        {"op": "eq", "field": {"token": "role"}, "value": "supervisor"},
-        {"op": "eq", "field": {"token": "role"}, "value": "worker"}]}
-    return out(call("agent.view.set", {
-        "source": source, "label": "hub team", "filter": team,
-        "sort": [{"field": "attention", "order": "desc"}, {"field": {"token": "parent"}},
-                 {"field": "pane_order"}]}))
+        res = None
+        for source in ("plugin:%s" % (os.environ.get("HERDR_PLUGIN_ID") or "herdr-hub"), "hub:cli"):
+            try:
+                res = hc.herdr_call("agent.view.clear", {"source": source}, timeout=3)
+            except hc.HerdrError:
+                pass
+        return out(res or {"active": False})
+    republish_tree()
+    out(ensure_view() or {"active": False, "error": "agent.view.set failed"})
 
 
 def cmd_open(a):
@@ -487,6 +645,57 @@ def cmd_open(a):
     r = subprocess.run(argv, capture_output=True, text=True)
     if r.returncode != 0:
         die((r.stderr or r.stdout).strip())
+
+
+def nav_target(agents, parents, created, current, mode):
+    """Pure navigation. agents: live agents in panel order [{"pane_id"}];
+    parents: worker pane -> supervisor pane; created: worker pane -> ts.
+    mode: next | prev (top-level sessions) · next-worker | prev-worker (current team)."""
+    panes = [x["pane_id"] for x in agents]
+    step = -1 if mode.startswith("prev") else 1
+    anchor = parents.get(current, current)
+    if mode in ("next", "prev"):
+        top = [p for p in panes if p not in parents]
+        if not top:
+            return None
+        if anchor not in top:
+            return top[0] if step > 0 else top[-1]
+        return top[(top.index(anchor) + step) % len(top)]
+    team = sorted((p for p in panes if parents.get(p) == anchor), key=lambda p: created.get(p, 0))
+    if not team:
+        return None
+    if current in team:
+        return team[(team.index(current) + step) % len(team)]
+    return team[0] if step > 0 else team[-1]
+
+
+def herdr_cli(*args):
+    """herdr CLI (resolves the right session even from keybinding shells)."""
+    import subprocess
+    r = subprocess.run([os.environ.get("HERDR_BIN_PATH") or "herdr"] + list(args),
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        die((r.stderr or r.stdout).strip() or "herdr %s failed" % args[0])
+    return json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+
+
+def cmd_nav(a):
+    """prefix . / , move between top-level sessions; prefix > / < between the current team's workers."""
+    agents = herdr_cli("agent", "list").get("result", {}).get("agents", [])
+    by_name = {x.get("name"): x["pane_id"] for x in agents if x.get("name")}
+    parents, created = {}, {}
+    for r in hs.registry().values():
+        pane = by_name.get(r.get("name"))
+        if pane and r.get("parent_pane"):
+            parents[pane], created[pane] = r["parent_pane"], r.get("created") or 0
+    current = os.environ.get("HERDR_ACTIVE_PANE_ID") or os.environ.get("HERDR_PANE_ID") or ""
+    target = nav_target(agents, parents, created, current, a.mode)
+    if not target:
+        herdr_cli("notification", "show", "hub: no workers in this team" if "worker" in a.mode
+                  else "hub: no sessions", "--sound", "none")
+        return
+    if target != current:
+        herdr_cli("agent", "focus", target)
 
 
 def cmd_doctor(a):
@@ -529,6 +738,11 @@ def main(argv=None):
                    help="auto (default; env HUB_LAYOUT): splits for the first HUB_MAX_SPLITS=2 "
                         "workers, then one tab per worker · split: always split · tab: always tab")
     s.add_argument("--permission-mode", help="claude --permission-mode for the worker")
+    s.add_argument("--readonly", action="store_true",
+                   help="worker only reads (review/research): never gets a worktree")
+    s.add_argument("--worktree", choices=["auto", "always", "never"],
+                   help="auto (default; env HUB_WORKTREE): own git worktree only when another editing "
+                        "worker of this supervisor already uses the repo checkout")
     s.add_argument("--ready-timeout", type=int, default=60, help="seconds to wait for the agent UI")
     s.epilog = "Native agent args go after `--`, e.g. hub spawn w1 -- --effort high"
 
@@ -591,8 +805,19 @@ def main(argv=None):
     s.add_argument("--placement", choices=["popup", "split", "tab", "overlay", "zoomed"])
     s.add_argument("--direction", default="down", choices=["right", "down"])
 
-    s = sub.add_parser("view", help="herdr agent panel: only hub team, or reset")
-    s.add_argument("mode", choices=["team", "reset"])
+    s = sub.add_parser("view", help="herdr agent panel as supervisor → workers tree, or reset")
+    s.add_argument("mode", nargs="?", default="tree", choices=["tree", "reset"])
+
+    s = sub.add_parser("merge", help="stage a worktree worker's changes in the main checkout")
+    s.add_argument("name")
+    s.add_argument("--keep", action="store_true", help="keep the worker and its worktree")
+
+    s = sub.add_parser("discard", help="delete a worktree worker's checkout, branch and work")
+    s.add_argument("name")
+    s.add_argument("--yes", action="store_true")
+
+    s = sub.add_parser("nav", help="focus next/prev top-level session or worker (keybindings)")
+    s.add_argument("mode", choices=["next", "prev", "next-worker", "prev-worker"])
     sub.add_parser("doctor", help="check the installation")
 
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -608,6 +833,7 @@ def main(argv=None):
     handlers = {"spawn": cmd_spawn, "list": cmd_list, "wait": cmd_wait, "result": cmd_result,
                 "send": cmd_send, "read": cmd_read, "stop": cmd_stop, "rule": cmd_rule,
                 "events": cmd_events, "doctor": cmd_doctor, "view": cmd_view, "open": cmd_open,
+                "merge": cmd_merge, "discard": cmd_discard, "nav": cmd_nav,
                 "board": lambda x: cmd_ui(x, "board.py"),
                 "activity": lambda x: cmd_ui(x, "activity.py")}
     if a.cmd not in handlers:

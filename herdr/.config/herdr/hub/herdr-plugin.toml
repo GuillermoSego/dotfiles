@@ -8,6 +8,11 @@ min_herdr_version = "0.9.0"
 description = "Multi-agent orchestration panels: supervisor/worker board and live activity feed from Claude Code hooks."
 platforms = ["macos", "linux"]
 
+# Agent views and pane metadata are not restored after a server restart:
+# re-apply the tree view and republish team tokens once the socket is ready.
+[[startup]]
+command = ["python3", "bin/hub", "view", "tree"]
+
 # Orchestration board: tree of supervisors → workers, state, model, tool, ctx, cost.
 [[panes]]
 id = "board"
@@ -37,10 +42,10 @@ contexts = ["workspace"]
 command = ["python3", "bin/hub", "open", "activity"]
 
 [[actions]]
-id = "team-view"
-title = "hub: agent panel shows only supervisors/workers"
+id = "tree-view"
+title = "hub: agent panel as supervisor → workers tree"
 contexts = ["workspace"]
-command = ["python3", "bin/hub", "view", "team"]
+command = ["python3", "bin/hub", "view", "tree"]
 
 [[actions]]
 id = "reset-view"

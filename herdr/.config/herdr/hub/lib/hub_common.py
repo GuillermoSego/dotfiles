@@ -122,6 +122,7 @@ def identity():
         "parent_pane": env.get("HUB_PARENT_PANE"),
         "task": env.get("HUB_TASK"),
         "model": env.get("HUB_MODEL"),
+        "family": env.get("HUB_FAMILY") or env.get("HUB_PARENT_PANE"),
         "bound": True,  # owns the pane: may write pane metadata, results, inbox
     }
     # `hub spawn` marks the calling pane as supervisor (no env var to set there).
@@ -247,6 +248,20 @@ def herdr_subscribe(subscriptions, sock_path=None):
 
 
 METADATA_SOURCE = "hub:claude"
+
+# Agent-panel tree (agent.view.set sorts by family, then depth): a supervisor
+# and its workers share `family` (the supervisor's pane id); `tree` is the glyph
+# drawn by the sidebar rows ($tree). Agents outside a team carry no tokens and
+# sort after the teams.
+TREE_SUPERVISOR, TREE_WORKER = "◆", "└─"
+
+
+def tree_tokens(role, family=None):
+    if role == "supervisor" and family:
+        return {"role": "supervisor", "family": family, "depth": "0", "tree": TREE_SUPERVISOR}
+    if role == "worker" and family:
+        return {"role": "worker", "family": family, "depth": "1", "tree": TREE_WORKER}
+    return {"family": None, "depth": None, "tree": None}
 
 
 def report_metadata(pane_id, tokens=None, title=None, seq=None):

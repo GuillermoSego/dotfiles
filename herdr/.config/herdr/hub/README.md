@@ -25,9 +25,10 @@ herdr (TUI, socket API)                         Claude Code (cada pane)
 | `lib/hub_common.py` | Rutas, redacción de secretos, log de eventos y cliente del socket de herdr. |
 | `lib/hub_policy.py` | Reglas deterministas e inbox de steering. |
 | `lib/hub_state.py` | Vista combinada (herdr + registro + hooks) para `hub` y los paneles. |
+| `lib/hub_worktree.py` | Decisión y ciclo de vida de los git worktrees de workers (crear, recoger, borrar). |
 | `lib/board.py`, `lib/activity.py` | Paneles TUI con ANSI puro y paleta Cyberdream. |
 | `bin/hub` | CLI de orquestación. |
-| `herdr-plugin.toml` | Plugin de herdr: panes `board` y `activity`, y acciones (`board`, `activity`, `team-view`, `reset-view`). |
+| `herdr-plugin.toml` | Plugin de herdr: panes `board` y `activity`, acciones (`board`, `activity`, `tree-view`, `reset-view`) y un `[[startup]]` que reaplica la vista en árbol. |
 | `policy.default.json` | Reglas versionadas. |
 | `tests/` | `python3 -m unittest discover -s tests` |
 
@@ -60,7 +61,10 @@ hub wait w1 w2 [--any] [--timeout 540]   # exit 3 = timeout
 hub result w1                            # last_assistant_message del hook Stop
 hub send w1 "…"                          # idle → prompt; working → inbox
 hub steer w1 "…"                         # siempre por inbox (a mitad de turno)
-hub read w1 · hub stop w1 [--close] · hub rule … · hub view team|reset · hub open board|activity · hub doctor
+hub merge w1 [--keep]                    # cambios de su worktree → staged en el checkout principal
+hub discard w1 --yes                     # borra worktree, rama y trabajo del worker
+hub read w1 · hub stop w1 [--close] · hub rule … · hub view [tree|reset] · hub open board|activity · hub doctor
+hub nav next|prev|next-worker|prev-worker   # lo usan los atajos prefix . , > <
 ```
 
 - **Layout** (`--layout auto|split|tab`, o la variable `HUB_LAYOUT`; por defecto `auto`):
@@ -70,8 +74,31 @@ hub read w1 · hub stop w1 [--close] · hub rule … · hub view team|reset · h
     Solo cuentan los workers vivos de la tab del supervisor: al cerrar uno se libera su hueco.
   - `split`: siempre en splits. `tab`: siempre en tabs. `--tab` o `--direction right|down` fuerzan la
     colocación de un worker concreto.
+- **Worktree automático** (`--worktree auto|always|never`, o `HUB_WORKTREE`; por defecto `auto`). `hub`
+  decide solo, sin que el supervisor tenga que pedirlo:
+  - Si el cwd no es un repo git, o el worker es `--readonly` (o `--permission-mode plan`), comparte la
+    carpeta.
+  - El **primer** worker que edita en un repo comparte el checkout: el caso común no necesita merge.
+  - Si ya hay otro worker editor vivo del mismo supervisor en ese checkout, el nuevo recibe un worktree
+    propio en `<repo>/.claude/worktrees/hub-<name>`, en la rama `hub/<name>` creada desde `HEAD`. Así dos
+    workers nunca pisan los mismos archivos.
+
+  Detalles:
+  - La ruta queda dentro del repo, así que Claude no muestra el diálogo de confianza. Se añade a
+    `.git/info/exclude`, de modo que `git status` sigue limpio.
+  - herdr crea el worktree con `worktree.create` y lo muestra como workspace hijo del repo en la sidebar.
+    Ese método no acepta variables de entorno, así que `hub` divide su pane raíz con el entorno `HUB_*` y
+    cierra el pane original.
+  - El prompt del worker recibe una nota con la ruta y la rama.
+  - Recoger el trabajo: `hub merge <name>` commitea lo pendiente en la rama y hace
+    `git merge --squash` hacia el checkout principal. Los cambios quedan **staged sin commit**, para
+    revisarlos con `git diff --cached`. Si hay conflicto aborta sin tocar nada. Después elimina el
+    workspace de herdr, el worktree y la rama (`--keep` los conserva).
+  - `hub stop <name> --close` borra el worktree si no tiene cambios. Si los tiene lo conserva y te
+    sugiere `hub merge` o `hub discard`.
+  - `hub list` muestra la rama `[hub/<name>]` de cada worker con worktree.
 - **Jerarquía**: cada worker recibe en su entorno `HUB_AGENT`, `HUB_ROLE=worker`, `HUB_PARENT`,
-  `HUB_PARENT_PANE`, `HUB_TASK` y `HUB_MODEL`. El pane que hace `spawn` queda marcado como `supervisor`.
+  `HUB_PARENT_PANE`, `HUB_FAMILY`, `HUB_TASK` y `HUB_MODEL`. El pane que hace `spawn` queda marcado como `supervisor`.
 - **Detección de fin de turno**: herdr reporta un estado asentado y además el hook Stop escribió un resultado
   posterior al último prompt. Para Codex, que no tiene hooks de hub, se usa `state_change_seq` y la lectura
   de pantalla.
@@ -121,8 +148,22 @@ Una línea JSON por evento en `events.jsonl`. Los campos son opcionales salvo `v
   errores, `p` pausa, `c` limpia.
 - **Sidebar**: `rows_by_agent.claude` muestra los tokens `$role $model $ctx $tool`, que se publican con
   `pane.report_metadata` (source `hub:claude`). El título del pane es la tarea.
-- **Vista del panel de agentes**: la acción `team-view` aplica `agent.view.set` para mostrar solo
-  supervisores y workers. `reset-view` la quita.
+- **Panel de agentes en árbol** (vista `hub tree`): cada supervisor aparece seguido de sus workers, y
+  las demás sesiones van después.
+  - El hook SessionStart y `hub spawn` (también para Codex) publican los tokens `family` (pane del
+    supervisor), `depth` (0/1) y `tree` (`◆` / `└─`).
+  - `agent.view.set` ordena por `family`, `depth`, atención y orden de workspace/tab/pane. La sidebar
+    pinta `$tree` delante del estado.
+  - Las vistas y la metadata de pane no sobreviven a un reinicio del servidor de herdr. Por eso el
+    `[[startup]]` del plugin ejecuta `hub view tree`, que vuelve a publicar los tokens desde el registro y
+    reaplica la vista. `hub view reset` (acción `reset-view`) vuelve al orden nativo.
+  - Los workers con worktree aparecen además anidados bajo el workspace del repo en la sección
+    `spaces`, que es el anidado nativo de herdr.
+- **Navegación jerárquica** (`hub nav`, atajos en `config.toml`):
+  - `prefix .` / `prefix ,` recorren solo las sesiones de primer nivel (supervisores y sesiones sueltas)
+    y se saltan los workers. Desde un worker se avanza relativo a su supervisor.
+  - `prefix >` / `prefix <` recorren los workers del supervisor actual, en orden de creación.
+  - El ciclo nativo de herdr por todos los agentes queda en `prefix alt+.` / `prefix alt+,`.
 
 ## Steering
 

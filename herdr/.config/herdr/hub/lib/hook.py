@@ -139,10 +139,12 @@ def on_session_start(p, ident):
     ev = base_event(p, ident, "session.start")
     ev.update(source=p.get("source"), model=model, task=hc.redact(ident["task"], 120))
     hc.append_event(ev)
-    safe_metadata(ident, tokens={"role": ident["role"], "model": short_model(model),
-                                 "task": hc.redact(ident["task"], 40), "parent": ident["parent"],
-                                 "tool": None, "ctx": None, "cost": None},
-                  title=ident["task"])
+    tokens = {"role": ident["role"], "model": short_model(model),
+              "task": hc.redact(ident["task"], 40), "parent": ident["parent"],
+              "tool": None, "ctx": None, "cost": None}
+    family = ident["family"] if ident["role"] == "worker" else ident["pane_id"]
+    tokens.update(hc.tree_tokens(ident["role"], family))
+    safe_metadata(ident, tokens=tokens, title=ident["task"])
 
 
 def on_prompt(p, ident):

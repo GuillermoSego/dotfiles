@@ -29,9 +29,12 @@ last_pane = ["prefix+semicolon"]
 # Dentro del picker, b filtra los agentes blocked.
 goto = ["prefix+a"]
 
-# Saltar entre agentes sin abrir el picker
-next_agent     = ["prefix+period"]
-previous_agent = ["prefix+comma"]
+# Saltar entre agentes: lo resuelve herdr-hub (abajo, [[keys.command]]) para
+# que prefix . / , recorran solo sesiones de primer nivel (no los workers).
+# El ciclo nativo de herdr (todos los agentes, workers incluidos) queda en
+# prefix alt+. / alt+, (si compartiera tecla, herdr desactivaría el comando).
+next_agent     = ["prefix+alt+period"]
+previous_agent = ["prefix+alt+comma"]
 
 # Lazygit en popup sobre el layout actual (igual que prefix g en tmux).
 # Sale con q.
@@ -49,6 +52,33 @@ type    = "popup"
 command = "lazygit"
 width   = "90%"
 height  = "90%"
+
+# herdr-hub: navegación jerárquica.
+#   prefix . / ,  → siguiente/anterior sesión de primer nivel (salta workers)
+#   prefix > / <  → siguiente/anterior worker del supervisor actual
+[[keys.command]]
+key         = "prefix+period"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub nav next"
+description = "hub: next session"
+
+[[keys.command]]
+key         = "prefix+comma"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub nav prev"
+description = "hub: previous session"
+
+[[keys.command]]
+key         = "prefix+>"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub nav next-worker"
+description = "hub: next worker"
+
+[[keys.command]]
+key         = "prefix+<"
+type        = "shell"
+command     = "$HOME/.config/herdr/hub/bin/hub nav prev-worker"
+description = "hub: previous worker"
 
 # herdr-hub (hub/README.md): paneles de orquestación alimentados por hooks.
 # prefix o → board (árbol supervisor → workers) en popup; prefix O → feed de
@@ -112,12 +142,17 @@ tab_bar_right_separator = " │ "
 show_agent_labels_on_pane_borders = true
 window_title = "herdr: {workspace} · {tab}"
 
-# Filas de la sidebar para Claude: la 3ª muestra tokens que reportan los hooks
-# de herdr-hub (pane metadata): rol (supervisor/worker), modelo, contexto y la
-# herramienta en curso. Sin hub los tokens no existen y la fila queda vacía.
+# Filas de la sidebar. herdr-hub publica tokens por pane (pane metadata):
+#   $tree  ◆ supervisor / └─ worker; la vista "hub tree" (agent.view.set) ordena
+#          cada supervisor seguido de sus workers, y las demás sesiones después
+#   $role $model $ctx $tool  rol, modelo, contexto y herramienta en curso
+# Sin hub los tokens no existen y no se pinta nada.
+[ui.sidebar.agents]
+rows = [[{ token = "$tree", fg = "#7b8496" }, "state_icon", "machine", "workspace", "tab"], ["agent"]]
+
 [ui.sidebar.agents.rows_by_agent]
 claude = [
-  ["state_icon", "workspace", "tab"],
+  [{ token = "$tree", fg = "#7b8496" }, "state_icon", "workspace", "tab"],
   ["terminal_title_stripped"],
   [{ token = "$role", fg = "#bd5eff" }, { token = "$model", fg = "#5ea1ff" }, { token = "$ctx", fg = "#5ef1ff" }, { token = "$tool", dim = true }],
 ]
