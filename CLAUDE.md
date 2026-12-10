@@ -31,6 +31,7 @@ Symlinks are created by `install.sh` (not GNU Stow). The directory layout mirror
 - `lua/config/lazy.lua` — All plugin declarations and keymaps. Each plugin's config and keybindings are defined inline within the lazy.nvim spec.
 - `lua/config/lsp.lua` — LSP module exporting `on_attach()`, `get_capabilities()`, `setup_diagnostics()`, and `setup()`. Configures **Pyright** + **Ruff** (Python), **gopls** (Go), and **lua_ls** (Lua). Mason auto-installs LSP servers, `mason-tool-installer` auto-installs formatters/debuggers.
 - `lua/config/sql.lua` — Fast query flow on top of vim-dadbod/dadbod-ui: `new_query()` opens a connected scratch buffer without the drawer, `exec_statement()` runs only the statement under the cursor, `attach()` wires the buffer-local maps from the `FileType sql` autocmd.
+- `lua/config/mdtable.lua` — Markdown tables wider than the window are concealed and redrawn with wrapped cells (virtual lines); the source shows when the cursor enters. `<leader>tv` opens the table under the cursor in a float.
 
 **Language support:**
 - **Go**: gopls (LSP), gofumpt + goimports-reviser + golines (formatting), delve (debugging via nvim-dap-go)

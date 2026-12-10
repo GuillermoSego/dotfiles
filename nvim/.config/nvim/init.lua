@@ -36,15 +36,15 @@ vim.opt.foldlevelstart = 99
 -- Configuración keymaps
 vim.keymap.set("n", "<leader>ns", ":nohlsearch<CR>", { noremap = true, silent = true })
 
--- Markdown: sin wrap para que las tablas anchas no se corten (scroll con zL/zH).
--- <leader>tw alterna el wrap para leer párrafos largos.
+-- Markdown: los párrafos se parten por palabra y las tablas anchas se ajustan
+-- solas (config.mdtable). <leader>tw alterna el wrap para editar una tabla.
 vim.api.nvim_create_autocmd("FileType", {
   pattern = "markdown",
   callback = function(args)
-    vim.opt_local.wrap = false
-    vim.opt_local.linebreak = true -- con wrap activo, no partir palabras
+    vim.opt_local.linebreak = true
     vim.keymap.set("n", "<leader>tw", "<cmd>setlocal wrap!<cr>",
       { buffer = args.buf, desc = "Toggle wrap" })
+    require("config.mdtable").attach(args.buf)
     -- Ver la tabla bajo el cursor completa, con las celdas ajustadas
     vim.keymap.set("n", "<leader>tv", function() require("config.mdtable").open() end,
       { buffer = args.buf, desc = "Ver tabla" })

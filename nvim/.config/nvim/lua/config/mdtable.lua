@@ -1,5 +1,5 @@
--- Visor de tablas markdown: abre la tabla bajo el cursor en una ventana
--- flotante, ajustando el texto de cada celda al ancho de la pantalla.
+-- Tablas markdown anchas: ajusta el texto de cada celda al ancho disponible,
+-- en el propio buffer (attach) o en una ventana flotante (open).
 local M = {}
 
 local width_of = vim.fn.strdisplaywidth
@@ -142,6 +142,93 @@ function M.open()
   for _, key in ipairs({ "q", "<Esc>" }) do
     vim.keymap.set("n", key, "<cmd>close<cr>", { buffer = buf, nowait = true })
   end
+end
+
+-- Render automático: las tablas más anchas que la ventana se ocultan y en su
+-- lugar se dibuja la versión ajustada. Al entrar con el cursor (o en insert)
+-- se vuelve a ver el markdown original.
+local ns = vim.api.nvim_create_namespace("mdtable")
+
+local function tables(lines)
+  local found, i, fenced = {}, 1, false
+  while i <= #lines do
+    if lines[i]:match("^%s*```") or lines[i]:match("^%s*~~~") then
+      fenced = not fenced
+    elseif not fenced and lines[i]:find("|", 1, true) and lines[i + 1]
+        and lines[i + 1]:find("|", 1, true) and is_delimiter(lines[i + 1]) then
+      local last = i + 1
+      while lines[last + 1] and lines[last + 1]:find("|", 1, true) do last = last + 1 end
+      table.insert(found, { first = i, last = last })
+      i = last
+    end
+    i = i + 1
+  end
+  return found
+end
+
+function M.refresh(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then return end
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 or vim.wo[win].conceallevel < 2 then return end
+  if win == vim.api.nvim_get_current_win() and vim.fn.mode():match("^[iR]") then return end
+
+  local info = vim.fn.getwininfo(win)[1]
+  local available = info.width - info.textoff
+  local cursor = vim.api.nvim_win_get_cursor(win)[1]
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local inside = false
+
+  for _, t in ipairs(tables(lines)) do
+    local widest = 0
+    for i = t.first, t.last do widest = math.max(widest, width_of(lines[i])) end
+    -- El ancla es la línea de después (o la de antes si la tabla cierra el archivo)
+    local below = t.last < #lines
+    local editing = cursor >= t.first and cursor <= t.last
+    if editing and widest > available then inside = true end
+    if widest > available and not editing and (below or t.first > 1) then
+      local virt = {}
+      for n, text in ipairs(M.render(table_at(lines, t.first), available)) do
+        local group = n <= 3 and "RenderMarkdownTableHead" or "RenderMarkdownTableRow"
+        virt[n] = { { text, group } }
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns, t.first - 1, 0, {
+        end_row = t.last - 1,
+        conceal_lines = "",
+      })
+      vim.api.nvim_buf_set_extmark(buf, ns, below and t.last or t.first - 2, 0, {
+        virt_lines = virt,
+        virt_lines_above = below,
+      })
+    end
+  end
+
+  -- Dentro de una tabla ancha el markdown original se lee mejor sin wrap.
+  -- Solo se cambia al entrar, para respetar <leader>tw.
+  if inside and not vim.w[win].mdtable_unwrapped and vim.wo[win].wrap then
+    vim.w[win].mdtable_unwrapped = true
+    vim.wo[win][0].wrap = false
+  elseif not inside and vim.w[win].mdtable_unwrapped then
+    vim.w[win].mdtable_unwrapped = nil
+    vim.wo[win][0].wrap = true
+  end
+end
+
+function M.attach(buf)
+  local group = vim.api.nvim_create_augroup("mdtable_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd(
+    { "BufWinEnter", "CursorMoved", "TextChanged", "InsertEnter", "ModeChanged", "WinResized" },
+    {
+      group = group,
+      buffer = buf,
+      callback = function()
+        M.refresh(buf)
+        -- render-markdown cambia conceallevel con un pequeño retraso
+        vim.defer_fn(function() M.refresh(buf) end, 150)
+      end,
+    }
+  )
+  vim.defer_fn(function() M.refresh(buf) end, 300)
 end
 
 return M
