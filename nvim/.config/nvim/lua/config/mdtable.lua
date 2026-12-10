@@ -166,6 +166,19 @@ local function tables(lines)
   return found
 end
 
+-- Separa bordes y texto para que solo los bordes lleven color de tabla
+local function chunks(line, header)
+  if not line:find("^│") then return { { line, "RenderMarkdownTableRow" } } end
+  local out = {}
+  for i, part in ipairs(vim.split(line, "│", { plain = true })) do
+    if i > 1 then table.insert(out, { "│", "RenderMarkdownTableRow" }) end
+    if part ~= "" then
+      table.insert(out, { part, header and { "Normal", "@markup.strong" } or "Normal" })
+    end
+  end
+  return out
+end
+
 function M.refresh(buf)
   if not vim.api.nvim_buf_is_valid(buf) then return end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -188,9 +201,10 @@ function M.refresh(buf)
     if editing and widest > available then inside = true end
     if widest > available and not editing and (below or t.first > 1) then
       local virt = {}
+      local header = true
       for n, text in ipairs(M.render(table_at(lines, t.first), available)) do
-        local group = n <= 3 and "RenderMarkdownTableHead" or "RenderMarkdownTableRow"
-        virt[n] = { { text, group } }
+        if text:find("^├") then header = false end
+        virt[n] = chunks(text, header)
       end
       vim.api.nvim_buf_set_extmark(buf, ns, t.first - 1, 0, {
         end_row = t.last - 1,
