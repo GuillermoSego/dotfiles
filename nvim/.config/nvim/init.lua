@@ -45,6 +45,9 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.opt_local.linebreak = true -- con wrap activo, no partir palabras
     vim.keymap.set("n", "<leader>tw", "<cmd>setlocal wrap!<cr>",
       { buffer = args.buf, desc = "Toggle wrap" })
+    -- Ver la tabla bajo el cursor completa, con las celdas ajustadas
+    vim.keymap.set("n", "<leader>tv", function() require("config.mdtable").open() end,
+      { buffer = args.buf, desc = "Ver tabla" })
   end,
 })
 
